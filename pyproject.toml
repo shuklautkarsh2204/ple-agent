@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ple-agent"
+version = "0.1.0"
+description = "A modular autonomous engineering harness for PLE"
+requires-python = ">=3.12"
+dependencies = [
+    "openai==3.26.1",
+    "websockets==15.0.1",
+]
+
+[tool.setuptools]
+packages = ["ple_agent"]
+py-modules = ["harness", "serve", "taskbridge"]
