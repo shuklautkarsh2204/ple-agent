@@ -11,11 +11,13 @@ import socket
 import sys
 import unittest
 from typing import Any
+from unittest.mock import patch
 
 from websockets.asyncio.client import connect
 
 import harness
 import taskbridge
+from ple_agent.model_client import ModelReply
 from ple_agent.tools import TaskTools
 
 
@@ -48,27 +50,134 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await server
 
-    async def test_real_harness_accepts_task_and_completes_honestly(self) -> None:
-        server, url = await self.start_server(harness.solve)
-        try:
-            async with connect(url, ping_interval=None) as ws:
-                await ws.send(json.dumps({
-                    "type": "task",
-                    "protocol": 1,
-                    "session": "test-session",
-                    "instruction": "Do a test task.",
-                    "workdir": "/app",
-                    "limits": {"agent_timeout_sec": 30},
-                    "mcp_servers": [],
-                }))
-                while True:
-                    message = json.loads(await ws.recv())
-                    if message["type"] == "done":
-                        break
-                self.assertIn("not implemented", message["final_message"])
-                self.assertIn("No deliverables were created", message["final_message"])
-        finally:
-            await self.stop_server(server)
+    async def test_real_harness_accepts_task_and_returns_model_answer(self) -> None:
+        class FakeModel:
+            model = "test-model"
+
+            async def complete(self, messages, *, tools=None):
+                self.messages = messages
+                self.tools = tools
+                return ModelReply(
+                    {"role": "assistant", "content": "Task completed."},
+                    "stop",
+                    5,
+                    2,
+                    0,
+                )
+
+        fake_model = FakeModel()
+        with patch("harness.ModelClient", return_value=fake_model):
+            server, url = await self.start_server(harness.solve)
+            try:
+                async with connect(url, ping_interval=None) as ws:
+                    await ws.send(json.dumps({
+                        "type": "task",
+                        "protocol": 1,
+                        "session": "test-session",
+                        "instruction": "Do a test task.",
+                        "workdir": "/app",
+                        "limits": {"agent_timeout_sec": 30},
+                        "mcp_servers": [],
+                    }))
+                    while True:
+                        message = json.loads(await ws.recv())
+                        if message["type"] == "done":
+                            break
+                    self.assertEqual(message["final_message"], "Task completed.")
+                    self.assertEqual(fake_model.messages[1]["content"], "Do a test task.")
+            finally:
+                await self.stop_server(server)
+
+    async def test_harness_tool_call_round_trip_through_protocol(self) -> None:
+        class FakeModel:
+            model = "test-model"
+
+            def __init__(self) -> None:
+                self.messages: list[list[dict[str, Any]]] = []
+                self.turn = 0
+
+            async def complete(self, messages, *, tools=None):
+                self.messages.append(json.loads(json.dumps(messages)))
+                self.turn += 1
+                if self.turn == 1:
+                    return ModelReply(
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "provider_signature": "keep-this",
+                            "tool_calls": [{
+                                "id": "protocol-call-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "bash",
+                                    "arguments": '{"command":"printf PLE_OK"}',
+                                },
+                            }],
+                        },
+                        "tool_calls",
+                        10,
+                        3,
+                        0,
+                    )
+                return ModelReply(
+                    {
+                        "role": "assistant",
+                        "content": "Command completed; output was PLE_OK.",
+                    },
+                    "stop",
+                    12,
+                    4,
+                    0,
+                )
+
+        fake_model = FakeModel()
+        with patch("harness.ModelClient", return_value=fake_model):
+            server, url = await self.start_server(harness.solve)
+            try:
+                async with connect(url, ping_interval=None) as ws:
+                    await ws.send(json.dumps({
+                        "type": "task",
+                        "protocol": 1,
+                        "session": "tool-round-trip",
+                        "instruction": "Run a check command and summarize its result.",
+                        "workdir": "/app",
+                        "limits": {"agent_timeout_sec": 30},
+                        "mcp_servers": [],
+                    }))
+                    while True:
+                        message = json.loads(await ws.recv())
+                        if message["type"] == "exec":
+                            self.assertEqual(
+                                message["command"], "printf PLE_OK"
+                            )
+                            await ws.send(json.dumps({
+                                "type": "result",
+                                "id": message["id"],
+                                "exit_code": 0,
+                                "output": "PLE_OK",
+                                "truncated": False,
+                                "timed_out": False,
+                            }))
+                        elif message["type"] == "done":
+                            break
+                        else:
+                            self.assertIn(message["type"], ("log", "usage"))
+
+                    self.assertEqual(
+                        message["final_message"],
+                        "Command completed; output was PLE_OK.",
+                    )
+                    self.assertEqual(len(fake_model.messages), 2)
+                    second_turn = fake_model.messages[1]
+                    assistant_call = second_turn[-2]
+                    tool_result = second_turn[-1]
+                    self.assertEqual(
+                        assistant_call["provider_signature"], "keep-this"
+                    )
+                    self.assertEqual(tool_result["tool_call_id"], "protocol-call-1")
+                    self.assertIn("PLE_OK", tool_result["content"])
+            finally:
+                await self.stop_server(server)
 
     async def test_entrypoint_listens_on_port_environment_variable(self) -> None:
         port = unused_port()
@@ -91,19 +200,11 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
                         url, open_timeout=0.1, ping_interval=None
                     ) as ws:
                         await ws.send(json.dumps({
-                            "type": "task",
-                            "protocol": 1,
-                            "session": "entrypoint-test",
-                            "instruction": "fixture",
-                            "workdir": "/app",
-                            "limits": {"agent_timeout_sec": 30},
-                            "mcp_servers": [],
+                            "type": "not-a-task",
                         }))
-                        while True:
-                            message = json.loads(await ws.recv())
-                            if message["type"] == "done":
-                                break
-                    self.assertIn("not implemented", message["final_message"])
+                        message = json.loads(await ws.recv())
+                    self.assertEqual(message["type"], "error")
+                    self.assertIn("expected a task", message["message"])
                     break
                 except OSError:
                     if process.returncode is not None:

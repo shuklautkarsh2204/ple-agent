@@ -3,12 +3,10 @@
 This is an independent PLE submission entry. The WebSocket transport is
 adapted directly from the official `sample_submissions/taskbridge.py`.
 
-The current milestone verifies task initialization and the evaluator protocol.
-It does **not** implement an autonomous reasoning or tool-selection loop, so
-`harness.solve()` reports that work is not yet performed rather than claiming
-to have completed a task. `ModelClient` is a small adapter around the
-evaluator-provided OpenAI-compatible endpoint; the future loop will decide
-when to call it.
+The harness runs a single-model engineering loop with shell, file-read, and
+file-write tools. It preserves tool-call history, reports model usage, bounds
+tool output and iteration counts, and reserves task time for a final summary.
+The model is accessed through the evaluator-provided OpenAI-compatible endpoint.
 
 The model is selected in `submission.yaml`. The evaluator injects its endpoint
 and credentials through environment variables; this repository contains no
@@ -25,8 +23,8 @@ uv run python -m kit validate /workspaces/ple-agent
 uv run python -m kit check /workspaces/ple-agent
 ```
 
-To run the server locally (the current handler reports that task execution is
-not implemented yet):
+To run the server locally, provide the evaluator-compatible model environment
+variables (`MODEL_NAME`, `OPENAI_BASE_URL`, and `OPENAI_API_KEY`):
 
 ```bash
 cd /workspaces/ple-agent
