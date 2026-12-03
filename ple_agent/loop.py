@@ -10,7 +10,11 @@ from openai import APIError
 
 import taskbridge
 from ple_agent.context import Context
-from ple_agent.model_client import ModelClient
+from ple_agent.model_client import (
+    ModelClient,
+    ModelResponseError,
+    normalize_assistant_message,
+)
 from ple_agent.task_state import TaskState
 from ple_agent.telemetry import Telemetry
 from ple_agent.tools import TaskTools
@@ -207,23 +211,55 @@ class ToolCallingAgent:
                     state, "model call timed out", written_paths
                 )
             except APIError as exc:
+                await self._log_exception(
+                    "model API failure", exc
+                )
                 return self._incomplete(
                     state,
                     f"model API failure ({type(exc).__name__})",
                     written_paths,
                 )
-
-            await self.telemetry.usage(
-                self.model.model,
-                reply.input_tokens,
-                reply.output_tokens,
-                reply.cache_read_tokens,
-            )
-
-            message = reply.message
-            if not isinstance(message, dict):
+            except Exception as exc:
+                await self._log_exception(
+                    "unexpected model-client exception", exc
+                )
+                if isinstance(exc, ModelResponseError):
+                    return self._incomplete(
+                        state,
+                        f"malformed model response ({exc})",
+                        written_paths,
+                    )
                 return self._incomplete(
-                    state, "model returned a malformed response", written_paths
+                    state,
+                    f"unexpected model-client exception ({type(exc).__name__})",
+                    written_paths,
+                )
+
+            try:
+                await self.telemetry.usage(
+                    self.model.model,
+                    reply.input_tokens,
+                    reply.output_tokens,
+                    reply.cache_read_tokens,
+                )
+            except Exception as exc:
+                await self._log_exception("telemetry usage failure", exc)
+
+            try:
+                message = normalize_assistant_message(getattr(reply, "message", None))
+            except ModelResponseError as exc:
+                await self._log_exception("malformed model response", exc)
+                return self._incomplete(
+                    state,
+                    f"malformed model response ({exc})",
+                    written_paths,
+                )
+            except Exception as exc:
+                await self._log_exception("malformed model response", exc)
+                return self._incomplete(
+                    state,
+                    f"malformed model response ({type(exc).__name__})",
+                    written_paths,
                 )
             tool_calls = message.get("tool_calls")
             if tool_calls is None:
@@ -235,9 +271,20 @@ class ToolCallingAgent:
 
             if not tool_calls:
                 content = message.get("content")
+                if content is not None and not isinstance(content, str):
+                    await self._log_exception(
+                        "malformed model response",
+                        TypeError("assistant content is not text or null"),
+                    )
+                    return self._incomplete(
+                        state,
+                        "malformed model response (assistant content is not text)",
+                        written_paths,
+                    )
                 content = content if isinstance(content, str) else ""
                 if content and (
-                    reply.finish_reason != "length" or finalizing
+                    getattr(reply, "finish_reason", None) != "length"
+                    or finalizing
                 ):
                     session.final_message = content[:1_000_000]
                     return session.final_message
@@ -268,6 +315,10 @@ class ToolCallingAgent:
                 and call["id"]
                 for call in tool_calls
             ) or len({call["id"] for call in tool_calls}) != len(tool_calls):
+                await self._log_exception(
+                    "malformed model tool calls",
+                    ValueError("tool call missing or duplicate ID"),
+                )
                 return self._incomplete(
                     state, "model returned a tool call without a unique ID",
                     written_paths,
@@ -325,6 +376,15 @@ class ToolCallingAgent:
                         )
                     except (taskbridge.TaskError, ValueError, TypeError) as exc:
                         result = f"Tool error ({type(exc).__name__}): {exc}"
+                    except Exception as exc:
+                        await self._log_exception(
+                            f"unexpected exception in tool {name or 'unknown'}",
+                            exc,
+                        )
+                        result = (
+                            "Tool error: unexpected "
+                            f"{type(exc).__name__}: {exc}"
+                        )
 
                 context.append({
                     "role": "tool",
@@ -372,8 +432,19 @@ class ToolCallingAgent:
                         None,
                     )
                 timeout_sec = min(timeout_sec, available)
-            result = await self.tools.exec(
-                arguments["command"], timeout_sec=timeout_sec
+            # Give the evaluator's own timeout a small opportunity to return a
+            # correlated result before cancelling this local bridge wait.
+            local_timeout = timeout_sec + 0.25
+            if time_left is not None:
+                local_timeout = min(
+                    local_timeout,
+                    max(0.1, time_left - reserve_sec),
+                )
+            result = await asyncio.wait_for(
+                self.tools.exec(
+                    arguments["command"], timeout_sec=timeout_sec
+                ),
+                timeout=local_timeout,
             )
             output = result.get("output", "")
             output = output if isinstance(output, str) else str(output)
@@ -462,6 +533,15 @@ class ToolCallingAgent:
             text[:MAX_TOOL_OUTPUT_CHARS]
             + f"\n[tool output truncated; {omitted} characters omitted]"
         )
+
+    async def _log_exception(self, context: str, exc: Exception) -> None:
+        try:
+            await self.telemetry.log(
+                f"{context}: {type(exc).__name__}: {exc}"
+            )
+        except Exception:
+            # Telemetry must not replace the agent's explicit incomplete result.
+            pass
 
     @staticmethod
     def _context_size(messages: list[dict[str, Any]]) -> int:

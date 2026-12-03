@@ -291,6 +291,39 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await self.stop_server(server)
 
+    async def test_local_timeouts_remove_pending_bridge_requests(self) -> None:
+        class FakeWebSocket:
+            def __init__(self) -> None:
+                self.frames = []
+
+            async def send(self, frame: str) -> None:
+                self.frames.append(frame)
+
+        operations = (
+            ("bash", lambda session: session.exec("sleep 30")),
+            ("read_file", lambda session: session.read_file("/app/input")),
+            (
+                "write_file",
+                lambda session: session.write_file("/app/output", "hello"),
+            ),
+        )
+        for name, operation in operations:
+            with self.subTest(name=name):
+                ws = FakeWebSocket()
+                session = taskbridge.Session(
+                    ws,
+                    {
+                        "instruction": "fixture",
+                        "workdir": "/app",
+                        "limits": {},
+                        "mcp_servers": [],
+                    },
+                )
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(operation(session), 0.01)
+                self.assertEqual(session._waiting, {})
+                self.assertEqual(len(ws.frames), 1)
+
     async def test_advertised_mcp_then_file_write(self) -> None:
         async def handler(session: taskbridge.Session) -> str:
             tools = TaskTools(session)

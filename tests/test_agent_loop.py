@@ -364,6 +364,25 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tool_result["tool_call_id"], "stalled-read")
         self.assertIn("timed out", tool_result["content"])
 
+    async def test_bash_bridge_never_arriving_times_out_locally(self) -> None:
+        async def stalled_exec(command: str, timeout_sec: int = 120) -> dict:
+            await asyncio.Event().wait()
+            return {}
+
+        self.session.remaining = 2.1
+        with patch.object(self.tools, "exec", side_effect=stalled_exec):
+            with patch("ple_agent.loop.MIN_DEADLINE_REMAINING_SEC", 0.1):
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        self.make_agent(FakeModel([]))._execute(
+                            self.state,
+                            "bash",
+                            '{"command":"sleep 30"}',
+                            0.1,
+                        ),
+                        timeout=2,
+                    )
+
     async def test_model_api_failure_is_explicitly_incomplete(self) -> None:
         model = FakeModel([
             APIError("simulated failure", request=None, body=None)
@@ -372,6 +391,53 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         result = await self.make_agent(model).run(self.state)
 
         self.assertIn("Task incomplete: model API failure (APIError)", result)
+
+    async def test_unexpected_model_client_exception_is_incomplete_and_logged(self) -> None:
+        model = FakeModel([RuntimeError("model adapter exploded")])
+
+        result = await self.make_agent(model).run(self.state)
+
+        self.assertIn("unexpected model-client exception (RuntimeError)", result)
+        self.assertTrue(any(
+            "unexpected model-client exception: RuntimeError" in message
+            for message in self.telemetry.logs
+        ))
+
+    async def test_unexpected_tool_exception_is_reported_to_follow_up(self) -> None:
+        async def broken_exec(command: str, timeout_sec: int = 120) -> dict:
+            raise RuntimeError("tool implementation exploded")
+
+        with patch.object(self.tools, "exec", side_effect=broken_exec):
+            model = FakeModel([
+                reply({
+                    "role": "assistant",
+                    "tool_calls": [
+                        tool_call("broken-tool", "bash", '{"command":"boom"}')
+                    ],
+                }),
+                reply({"role": "assistant", "content": "Stopped safely."}),
+            ])
+
+            result = await self.make_agent(model).run(self.state)
+
+        self.assertEqual(result, "Stopped safely.")
+        self.assertIn("unexpected RuntimeError", model.calls[1][0][-1]["content"])
+        self.assertTrue(any(
+            "unexpected exception in tool bash: RuntimeError" in message
+            for message in self.telemetry.logs
+        ))
+
+    async def test_malformed_tool_call_list_is_explicitly_incomplete(self) -> None:
+        model = FakeModel([
+            reply({
+                "role": "assistant",
+                "tool_calls": "not-a-list",
+            }),
+        ])
+
+        result = await self.make_agent(model).run(self.state)
+
+        self.assertIn("malformed model response", result)
 
     async def test_empty_model_response_stops_after_bounded_retries(self) -> None:
         empty = reply({"role": "assistant", "content": None})
